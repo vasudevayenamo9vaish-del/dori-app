@@ -47,8 +47,13 @@ const Weather = () => {
       .channel('public:weather_check_ins')
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'weather_check_ins' }, (payload) => {
         setCheckIns(prev => {
+          // Keep only the rendered fields; the poster's user_id never goes into state.
+          const { id, text, country, created_at } = payload.new || {};
           const newItem = {
-            ...payload.new,
+            id,
+            text,
+            country,
+            created_at,
             top: `${Math.random() * 60 + 10}%`,
             left: `${Math.random() * 80 + 10}%`,
             delay: 0
@@ -67,7 +72,7 @@ const Weather = () => {
     try {
       const { data, error } = await supabase
         .from('weather_check_ins')
-        .select('*')
+        .select('id, text, country, created_at')
         .order('created_at', { ascending: false })
         .limit(30);
 

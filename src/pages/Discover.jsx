@@ -13,6 +13,9 @@ const COUNTRIES = [
   "Worldwide", "India", "USA", "Europe", "UK", "Australia", "Southeast Asia"
 ];
 
+// Same columns as the discover_profiles RPC; never other users' dob, push token or blocked_users.
+const DISCOVER_COLUMNS = 'id, first_name, age, gender, country, bio, avatar_url, current_mood, looking_for';
+
 const Discover = () => {
   const [profiles, setProfiles] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -41,12 +44,19 @@ const Discover = () => {
   async function fetchProfiles() {
     setLoading(true);
     try {
-      // Fetch ALL profiles except current user
-      let query = supabase.from('profiles').select('*').neq('id', user.id);
+      // Prefer the server-side function (excludes self and blocks, returns only public columns).
+      let { data, error, status } = await supabase.rpc('discover_profiles');
 
-      // Do NOT filter in Supabase. We will do it in JavaScript to guarantee it works regardless of RLS or PostgREST quirks.
-      const { data, error } = await query;
+      // Fall back to a direct read only while the function is not deployed yet.
+      if (error && (error.code === 'PGRST202' || status === 404)) {
+        // Do NOT filter in Supabase. We will do it in JavaScript to guarantee it works regardless of RLS or PostgREST quirks.
+        ({ data, error } = await supabase
+          .from('profiles')
+          .select(DISCOVER_COLUMNS)
+          .neq('id', user.id));
+      }
       if (error) throw error;
+      data = data || [];
       
       const { data: matches } = await supabase
         .from('matches')

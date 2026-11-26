@@ -1,57 +1,48 @@
+import process from 'node:process';
 import { initializeApp, cert, getApps } from 'firebase-admin/app';
 import { getMessaging } from 'firebase-admin/messaging';
+import { CORS_HEADERS, handleNotify } from './_lib/notifyCore.js';
 
-// Initialize Firebase Admin lazily when the endpoint is hit
-function getFirebaseAdmin() {
+// Chat push notifications (Vercel serverless function).
+// Requires `Authorization: Bearer <Supabase access token>` and a JSON body
+// { match_id, text }. All checks live in ./_lib/notifyCore.js.
+
+// Initialise Firebase Admin lazily, only once a request has passed every check.
+function getFirebaseMessaging() {
   if (getApps().length === 0) {
-    // In production (Vercel), this variable must be set in Vercel Project Settings!
+    // In production (Vercel), this variable must be set in the project settings.
     if (!process.env.FIREBASE_SERVICE_ACCOUNT) {
       throw new Error('FIREBASE_SERVICE_ACCOUNT environment variable is not set');
     }
-    const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-    
     initializeApp({
-      credential: cert(serviceAccount)
+      credential: cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)),
     });
   }
   return getMessaging();
 }
 
 export default async function handler(req, res) {
-  // Handle CORS for Vercel
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-
-  if (req.method === 'OPTIONS') {
-    return res.status(200).end();
+  // Wildcard origin is fine here: access is controlled by the bearer token, not cookies,
+  // and the Capacitor app calls from a different origin.
+  for (const [name, value] of Object.entries(CORS_HEADERS)) {
+    res.setHeader(name, value);
   }
 
-  if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method Not Allowed' });
-  }
-
+  // Vercel parses the body lazily and throws on malformed JSON; treat that as an empty body (400).
+  let body;
   try {
-    const { token, title, body } = req.body;
-
-    if (!token) {
-      return res.status(400).json({ error: 'Missing device token' });
-    }
-
-    const messaging = getFirebaseAdmin();
-
-    const message = {
-      notification: { title, body },
-      token: token,
-      android: {
-        priority: 'high'
-      }
-    };
-
-    const response = await messaging.send(message);
-    return res.status(200).json({ success: true, response });
-  } catch (error) {
-    console.error('Error sending message:', error);
-    return res.status(500).json({ error: error.message });
+    body = req.body;
+  } catch {
+    body = undefined;
   }
+
+  const result = await handleNotify(
+    { method: req.method, headers: req.headers, body },
+    { sendPush: (message) => getFirebaseMessaging().send(message) },
+  );
+
+  if (result.json === undefined) {
+    return res.status(result.status).end();
+  }
+  return res.status(result.status).json(result.json);
 }

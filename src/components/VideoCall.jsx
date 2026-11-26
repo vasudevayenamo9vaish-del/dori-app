@@ -52,7 +52,7 @@ export default function VideoCall({ channel, isInitiator, onEndCall, remoteUser,
 
         // Handle ICE candidates
         pc.onicecandidate = (event) => {
-          if (event.candidate) {
+          if (event.candidate && isComponentMounted) {
             channel.send({
               type: 'broadcast',
               event: 'webrtc_ice_candidate',
@@ -62,16 +62,69 @@ export default function VideoCall({ channel, isInitiator, onEndCall, remoteUser,
         };
 
         pc.onconnectionstatechange = () => {
+          if (!isComponentMounted) return;
           if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
             handleEndCall();
           }
         };
 
-        // 3. Signaling Listeners
+        // One offer and one answer per call; role is fixed at mount (isInitiator may change later as a prop).
+        let offerSent = false;
+        let offerAnswered = false;
+        let answerAccepted = false;
+        const pendingCandidates = [];
+
+        const flushCandidates = async () => {
+          while (pendingCandidates.length > 0) {
+            const candidate = pendingCandidates.shift();
+            try {
+              await pc.addIceCandidate(new RTCIceCandidate(candidate));
+            } catch (e) { console.error("Error adding ice candidate", e); }
+          }
+        };
+
+        const sendOffer = async () => {
+          if (offerSent) return;
+          offerSent = true;
+          try {
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            channel.send({
+              type: 'broadcast',
+              event: 'webrtc_offer',
+              payload: { offer, userId: currentUser.id }
+            });
+          } catch (e) { console.error("Error creating offer", e); }
+        };
+
+        const sendReady = () => {
+          channel.send({
+            type: 'broadcast',
+            event: 'webrtc_ready',
+            payload: { userId: currentUser.id }
+          });
+        };
+
+        // 3. Signaling Listeners (handlers stay on the channel after unmount, so each checks isComponentMounted)
+        channel.on('broadcast', { event: 'webrtc_ready' }, (payload) => {
+          if (!isComponentMounted || payload.payload.userId === currentUser.id) return;
+          if (isInitiator) {
+            // The callee's listeners are attached, so the offer will not be lost.
+            sendOffer();
+          } else if (!offerAnswered) {
+            // The caller came up after our first ready; tell it again.
+            sendReady();
+          }
+        });
+
         channel.on('broadcast', { event: 'webrtc_offer' }, async (payload) => {
-          if (payload.payload.userId === currentUser.id) return;
+          if (!isComponentMounted || payload.payload.userId === currentUser.id) return;
+          // Only the callee answers, and only the first offer of this call.
+          if (isInitiator || offerAnswered) return;
+          offerAnswered = true;
           try {
             await pc.setRemoteDescription(new RTCSessionDescription(payload.payload.offer));
+            await flushCandidates();
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
             channel.send({
@@ -83,37 +136,37 @@ export default function VideoCall({ channel, isInitiator, onEndCall, remoteUser,
         });
 
         channel.on('broadcast', { event: 'webrtc_answer' }, async (payload) => {
-          if (payload.payload.userId === currentUser.id) return;
+          if (!isComponentMounted || payload.payload.userId === currentUser.id) return;
+          // Only the caller takes an answer, only after its own offer, and only once.
+          if (!isInitiator || !offerSent || answerAccepted) return;
+          answerAccepted = true;
           try {
             await pc.setRemoteDescription(new RTCSessionDescription(payload.payload.answer));
+            await flushCandidates();
           } catch (e) { console.error("Error handling answer", e); }
         });
 
         channel.on('broadcast', { event: 'webrtc_ice_candidate' }, async (payload) => {
-          if (payload.payload.userId === currentUser.id) return;
+          if (!isComponentMounted || payload.payload.userId === currentUser.id) return;
+          // Candidates that arrive before the remote description are queued.
+          if (!pc.remoteDescription) {
+            pendingCandidates.push(payload.payload.candidate);
+            return;
+          }
           try {
             await pc.addIceCandidate(new RTCIceCandidate(payload.payload.candidate));
           } catch (e) { console.error("Error adding ice candidate", e); }
         });
 
         channel.on('broadcast', { event: 'call_ended' }, (payload) => {
+          if (!isComponentMounted) return;
           if (payload.payload.userId !== currentUser.id) {
             handleEndCall(false); // don't broadcast again
           }
         });
 
-        // 4. If Initiator, create Offer
-        if (isInitiator) {
-          try {
-            const offer = await pc.createOffer();
-            await pc.setLocalDescription(offer);
-            channel.send({
-              type: 'broadcast',
-              event: 'webrtc_offer',
-              payload: { offer, userId: currentUser.id }
-            });
-          } catch (e) { console.error("Error creating offer", e); }
-        }
+        // 4. Announce that our listeners are attached; the caller sends its offer once the callee is ready.
+        sendReady();
       } catch (err) {
         console.error("Media error:", err);
         setConnectionState('Camera/Mic permission denied.');

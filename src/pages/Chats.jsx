@@ -15,7 +15,7 @@ import MascotHugImg from '../assets/mascot_hug.jpg';
 import './Chats.css';
 
 const Chats = () => {
-  const { user, profile } = useAuth();
+  const { user } = useAuth();
   const [matches, setMatches] = useState([]);
   const [pendingRequests, setPendingRequests] = useState([]);
   const [sentRequests, setSentRequests] = useState([]);
@@ -35,6 +35,19 @@ const Chats = () => {
   }, []);
 
   const [videoCallState, setVideoCallState] = useState(null); // 'calling', 'receiving', 'connected'
+  // Broadcast handlers are registered once per chat, so they read call state and the message count through refs.
+  const videoCallStateRef = useRef(null);
+  const messageCountRef = useRef(0);
+  const setCallState = (next) => {
+    videoCallStateRef.current = next;
+    setVideoCallState(next);
+  };
+  useEffect(() => {
+    videoCallStateRef.current = videoCallState;
+  }, [videoCallState]);
+  useEffect(() => {
+    messageCountRef.current = (messages || []).length;
+  }, [messages]);
   const [isMuted, setIsMuted] = useState(false);
   const [showHug, setShowHug] = useState(false);
   const [showAcceptMascot, setShowAcceptMascot] = useState(false);
@@ -58,7 +71,7 @@ const Chats = () => {
   useBackButton(() => {
     if (videoCallState) {
       // First back button press ends the video call if active
-      setVideoCallState(null);
+      setCallState(null);
       chatChannelRef.current?.send({
         type: 'broadcast',
         event: 'call_ended',
@@ -77,10 +90,16 @@ const Chats = () => {
   useEffect(() => {
     if (activeChat) {
       fetchMessages(activeChat.match_id);
-      
+      // The previous chat's message count must not satisfy this chat's call gate.
+      messageCountRef.current = 0;
+
+      // Opt-in private channel: needs authorization policies on realtime.messages, so it stays off by default.
+      const usePrivateChannel = import.meta.env.VITE_REALTIME_PRIVATE === 'true';
+      let cancelled = false;
+
       const channel = supabase
-        .channel(`chat_${activeChat.match_id}`)
-        .on('postgres_changes', { 
+        .channel(`chat_${activeChat.match_id}`, usePrivateChannel ? { config: { private: true } } : undefined)
+        .on('postgres_changes', {
           event: 'INSERT', 
           schema: 'public', 
           table: 'messages',
@@ -99,24 +118,26 @@ const Chats = () => {
           }
         })
         .on('broadcast', { event: 'call_invite' }, (payload) => {
-          if (payload?.payload?.userId !== user?.id) {
-            setVideoCallState('receiving');
+          // Ring only when idle and the 5-message gate is met for this chat.
+          if (payload?.payload?.userId !== user?.id && videoCallStateRef.current === null && messageCountRef.current >= 5) {
+            setCallState('receiving');
           }
         })
         .on('broadcast', { event: 'call_accepted' }, (payload) => {
-          if (payload?.payload?.userId !== user?.id) {
-            setVideoCallState('connected');
+          // Only the side that placed the call may move to 'connected' on a remote accept.
+          if (payload?.payload?.userId !== user?.id && videoCallStateRef.current === 'calling') {
+            setCallState('connected');
           }
         })
         .on('broadcast', { event: 'call_declined' }, (payload) => {
-          if (payload?.payload?.userId !== user?.id) {
-            setVideoCallState(null);
+          if (payload?.payload?.userId !== user?.id && videoCallStateRef.current === 'calling') {
+            setCallState(null);
             alert(`${activeChat.first_name} declined the call.`);
           }
         })
         .on('broadcast', { event: 'call_ended' }, (payload) => {
-          if (payload?.payload?.userId !== user?.id) {
-            setVideoCallState(null);
+          if (payload?.payload?.userId !== user?.id && videoCallStateRef.current !== null) {
+            setCallState(null);
           }
         })
         .on('broadcast', { event: 'mascot_hug' }, async (payload) => {
@@ -128,15 +149,35 @@ const Chats = () => {
             setShowHug(true);
             setTimeout(() => setShowHug(false), 4000);
           }
-        })
-        .subscribe();
-        
+        });
+
+      if (usePrivateChannel) {
+        // Private channels need the user's JWT on the socket before joining.
+        supabase.realtime.setAuth()
+          .catch((err) => console.error('Realtime setAuth error:', err))
+          .finally(() => {
+            if (!cancelled) channel.subscribe();
+          });
+      } else {
+        channel.subscribe();
+      }
+
       // Initialize mute state for this chat
       setIsMuted(localStorage.getItem(`muted_${activeChat.match_id}`) === 'true');
 
       chatChannelRef.current = channel;
 
       return () => {
+        cancelled = true;
+        // A call never carries over to another chat.
+        if (videoCallStateRef.current !== null) {
+          channel.send({
+            type: 'broadcast',
+            event: 'call_ended',
+            payload: { userId: user.id }
+          });
+          setCallState(null);
+        }
         supabase.removeChannel(channel);
         chatChannelRef.current = null;
       };
@@ -312,10 +353,11 @@ const Chats = () => {
       await Haptics.impact({ style: ImpactStyle.Light });
     }
     
+    const messageText = inputText;
     const newMsg = {
       match_id: activeChat.match_id,
       sender_id: user.id,
-      text: inputText
+      text: messageText
     };
 
     setInputText('');
@@ -345,24 +387,25 @@ const Chats = () => {
 
     // TRIGGER PUSH NOTIFICATION VIA LOCAL SERVER
     try {
-      // The activeChat object represents the OTHER user's profile, so activeChat.id is their ID!
-      const receiverId = activeChat.id;
-      // 2. Get their device token
-      const { data: receiver } = await supabase.from('profiles').select('device_token').eq('id', receiverId).single();
-      
-      if (receiver && receiver.device_token) {
+      // The server resolves the receiver and their device token from the match; it needs our access token.
+      const { data: { session } } = await supabase.auth.getSession();
+      const accessToken = session?.access_token;
+
+      if (accessToken) {
         // Use Vercel API in production, local Node.js server in development
-        const apiUrl = import.meta.env.PROD 
+        const apiUrl = import.meta.env.PROD
           ? '/api/notify'
           : (Capacitor.isNativePlatform() ? 'http://10.0.2.2:3001/notify' : 'http://localhost:3001/notify');
-          
+
         await fetch(apiUrl, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${accessToken}`
+          },
           body: JSON.stringify({
-            token: receiver.device_token,
-            title: `New message from ${profile?.first_name || 'someone'}`,
-            body: inputText.length > 50 ? inputText.substring(0, 50) + '...' : inputText
+            match_id: newMsg.match_id,
+            text: messageText
           })
         });
       }
@@ -483,7 +526,8 @@ const Chats = () => {
             <button 
               className="video-btn" 
               onClick={() => {
-                setVideoCallState('calling');
+                if (videoCallStateRef.current !== null) return;
+                setCallState('calling');
                 chatChannelRef.current?.send({
                   type: 'broadcast',
                   event: 'call_invite',
@@ -598,7 +642,8 @@ const Chats = () => {
               <button 
                 className="control-btn end-call" 
                 onClick={() => {
-                  setVideoCallState(null);
+                  if (videoCallStateRef.current !== 'receiving') return;
+                  setCallState(null);
                   chatChannelRef.current?.send({
                     type: 'broadcast',
                     event: 'call_declined',
@@ -612,7 +657,9 @@ const Chats = () => {
                 className="control-btn" 
                 style={{ backgroundColor: 'var(--primary-teal)' }}
                 onClick={() => {
-                  setVideoCallState('connected'); // we are not initiator, we wait for offer
+                  // Local consent: only a ringing call can be accepted.
+                  if (videoCallStateRef.current !== 'receiving') return;
+                  setCallState('connected'); // we are not initiator, we wait for offer
                   chatChannelRef.current?.send({
                     type: 'broadcast',
                     event: 'call_accepted',
@@ -632,7 +679,7 @@ const Chats = () => {
         <VideoCall 
           channel={chatChannelRef.current}
           isInitiator={videoCallState === 'calling'}
-          onEndCall={() => setVideoCallState(null)}
+          onEndCall={() => setCallState(null)}
           remoteUser={activeChat}
           currentUser={user}
         />

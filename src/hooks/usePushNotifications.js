@@ -29,7 +29,7 @@ export const usePushNotifications = (user, navigate) => {
     // Listeners for push notification events
     const addListeners = async () => {
       await PushNotifications.addListener('registration', async (token) => {
-        console.log('Push registration success, token: ' + token.value);
+        console.log('Push registration success');
         
         // Fetch the LATEST user directly to avoid stale closures!
         const { data: { user: currentUser } } = await supabase.auth.getUser();
@@ -43,7 +43,7 @@ export const usePushNotifications = (user, navigate) => {
           if (error) {
             console.error('Supabase token update error:', error);
           } else {
-            console.log('Successfully saved device_token to Supabase:', token.value);
+            console.log('Successfully saved device_token to Supabase');
           }
         }
       });
