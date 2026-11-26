@@ -35,19 +35,19 @@ const Chats = () => {
   }, []);
 
   const [videoCallState, setVideoCallState] = useState(null); // 'calling', 'receiving', 'connected'
-  // Broadcast handlers are registered once per chat, so they read call state and the message count through refs.
+  // 'caller' or 'callee' for the current call; a role change remounts <VideoCall>.
+  const [callRole, setCallRole] = useState(null);
+  // Broadcast handlers are registered once per chat, so they read call state through a ref.
   const videoCallStateRef = useRef(null);
-  const messageCountRef = useRef(0);
-  const setCallState = (next) => {
+  const setCallState = (next, role) => {
     videoCallStateRef.current = next;
     setVideoCallState(next);
+    if (next === null) setCallRole(null);
+    else if (role !== undefined) setCallRole(role);
   };
   useEffect(() => {
     videoCallStateRef.current = videoCallState;
   }, [videoCallState]);
-  useEffect(() => {
-    messageCountRef.current = (messages || []).length;
-  }, [messages]);
   const [isMuted, setIsMuted] = useState(false);
   const [showHug, setShowHug] = useState(false);
   const [showAcceptMascot, setShowAcceptMascot] = useState(false);
@@ -90,8 +90,6 @@ const Chats = () => {
   useEffect(() => {
     if (activeChat) {
       fetchMessages(activeChat.match_id);
-      // The previous chat's message count must not satisfy this chat's call gate.
-      messageCountRef.current = 0;
 
       // Opt-in private channel: needs authorization policies on realtime.messages, so it stays off by default.
       const usePrivateChannel = import.meta.env.VITE_REALTIME_PRIVATE === 'true';
@@ -118,9 +116,27 @@ const Chats = () => {
           }
         })
         .on('broadcast', { event: 'call_invite' }, (payload) => {
-          // Ring only when idle and the 5-message gate is met for this chat.
-          if (payload?.payload?.userId !== user?.id && videoCallStateRef.current === null && messageCountRef.current >= 5) {
+          if (payload?.payload?.userId === user?.id) return;
+          if (videoCallStateRef.current === null) {
+            // Ring only when idle.
             setCallState('receiving');
+          } else if (videoCallStateRef.current === 'calling') {
+            if (String(user.id) > String(activeChat.id)) {
+              // Both pressed call: the higher user id yields and becomes the callee (it already chose to call).
+              setCallState('connected', 'callee');
+              channel.send({
+                type: 'broadcast',
+                event: 'call_accepted',
+                payload: { userId: user.id }
+              });
+            } else {
+              // The lower user id stays caller; re-send our invite in case the first one was missed, so the other side yields.
+              channel.send({
+                type: 'broadcast',
+                event: 'call_invite',
+                payload: { userId: user.id }
+              });
+            }
           }
         })
         .on('broadcast', { event: 'call_accepted' }, (payload) => {
@@ -527,7 +543,7 @@ const Chats = () => {
               className="video-btn" 
               onClick={() => {
                 if (videoCallStateRef.current !== null) return;
-                setCallState('calling');
+                setCallState('calling', 'caller');
                 chatChannelRef.current?.send({
                   type: 'broadcast',
                   event: 'call_invite',
@@ -659,7 +675,7 @@ const Chats = () => {
                 onClick={() => {
                   // Local consent: only a ringing call can be accepted.
                   if (videoCallStateRef.current !== 'receiving') return;
-                  setCallState('connected'); // we are not initiator, we wait for offer
+                  setCallState('connected', 'callee'); // we are not initiator, we wait for offer
                   chatChannelRef.current?.send({
                     type: 'broadcast',
                     event: 'call_accepted',
@@ -675,10 +691,11 @@ const Chats = () => {
       )}
 
       
-      {(videoCallState === 'calling' || videoCallState === 'connected') && (
-        <VideoCall 
+      {(videoCallState === 'calling' || videoCallState === 'connected') && callRole && (
+        <VideoCall
+          key={callRole}
           channel={chatChannelRef.current}
-          isInitiator={videoCallState === 'calling'}
+          isInitiator={callRole === 'caller'}
           onEndCall={() => setCallState(null)}
           remoteUser={activeChat}
           currentUser={user}

@@ -13,7 +13,8 @@ const COUNTRIES = [
   "Worldwide", "India", "USA", "Europe", "UK", "Australia", "Southeast Asia"
 ];
 
-// Same columns as the discover_profiles RPC; never other users' dob, push token or blocked_users.
+// Same columns as the discover_profiles RPC; the client does not request other users' dob, push token or
+// blocked_users (protecting them is a database matter, see supabase/sql/README.md).
 const DISCOVER_COLUMNS = 'id, first_name, age, gender, country, bio, avatar_url, current_mood, looking_for';
 
 const Discover = () => {

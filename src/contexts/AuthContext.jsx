@@ -4,7 +4,7 @@ import { getDefaultAvatar } from '../utils/avatarCatalog';
 
 const AuthContext = createContext();
 
-// Own-row columns the app reads from `profile`; the push token column stays write-only on the client.
+// Own-row columns the app reads from `profile`; the client does not read the push token.
 const PROFILE_COLUMNS = 'id, first_name, dob, age, country, gender, bio, avatar_url, current_mood, looking_for, blocked_users';
 
 export const AuthProvider = ({ children }) => {

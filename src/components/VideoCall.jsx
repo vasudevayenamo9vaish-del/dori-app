@@ -26,7 +26,11 @@ export default function VideoCall({ channel, isInitiator, onEndCall, remoteUser,
       try {
         // 1. Get Local Media
         const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-        if (!isComponentMounted) return;
+        if (!isComponentMounted) {
+          // Unmounted (call ended or role switched) while waiting for media: release the camera/mic.
+          stream.getTracks().forEach(track => track.stop());
+          return;
+        }
         
         localStreamRef.current = stream;
         if (localVideoRef.current) {
@@ -101,17 +105,19 @@ export default function VideoCall({ channel, isInitiator, onEndCall, remoteUser,
           channel.send({
             type: 'broadcast',
             event: 'webrtc_ready',
-            payload: { userId: currentUser.id }
+            payload: { userId: currentUser.id, role: isInitiator ? 'caller' : 'callee' }
           });
         };
 
         // 3. Signaling Listeners (handlers stay on the channel after unmount, so each checks isComponentMounted)
         channel.on('broadcast', { event: 'webrtc_ready' }, (payload) => {
           if (!isComponentMounted || payload.payload.userId === currentUser.id) return;
-          if (isInitiator) {
+          const peerRole = payload.payload.role;
+          if (isInitiator && peerRole === 'callee') {
             // The callee's listeners are attached, so the offer will not be lost.
+            // A ready from a caller instance (e.g. the other side before it yielded in a glare) never triggers an offer.
             sendOffer();
-          } else if (!offerAnswered) {
+          } else if (!isInitiator && peerRole === 'caller' && !offerAnswered) {
             // The caller came up after our first ready; tell it again.
             sendReady();
           }
@@ -169,8 +175,12 @@ export default function VideoCall({ channel, isInitiator, onEndCall, remoteUser,
         sendReady();
       } catch (err) {
         console.error("Media error:", err);
+        // An instance that was already unmounted must not end the call that replaced it.
+        if (!isComponentMounted) return;
         setConnectionState('Camera/Mic permission denied.');
-        setTimeout(() => handleEndCall(), 3000);
+        setTimeout(() => {
+          if (isComponentMounted) handleEndCall();
+        }, 3000);
       }
     };
 
