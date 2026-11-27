@@ -4,14 +4,18 @@
 //
 // Contract:
 //   POST, header `Authorization: Bearer <Supabase access token>`,
-//   JSON body { match_id, text }. Any other body fields are ignored.
+//   JSON body { match_id, message_id }. Any other body fields (including `text`) are ignored.
 //
 // Checks, in order:
 //   1. a bearer token is present (no network call before this passes),
-//   2. the body has a match_id and a non-empty string text,
+//   2. the body has a match_id and a message_id (non-empty string or finite number),
 //   3. Supabase Auth confirms the token belongs to a signed-in user,
-//   4. that user is a party to the match and the match is accepted.
-// Title, body and recipient are built here on the server, never taken from the request.
+//   4. that user is a party to the match and the match is accepted,
+//   5. the message, read with the caller's own permissions, exists, was sent by
+//      the caller, belongs to this match and was created within the last
+//      2 minutes (and not more than 2 minutes in the future).
+// Title, body and recipient are built here on the server, never taken from the request:
+// the body is the stored message text.
 //
 // This module does not import firebase-admin: each caller passes its own
 // `sendPush(message)` so the Firebase app is initialised only by its owner.
@@ -67,10 +71,23 @@ function readBody(body) {
   return body && typeof body === 'object' && !Array.isArray(body) ? body : {};
 }
 
-function isValidMatchId(id) {
+function isValidId(id) {
   if (typeof id === 'string') return id.trim().length > 0;
   if (typeof id === 'number') return Number.isFinite(id);
   return false;
+}
+
+// A push may only follow a message that was just written.
+const MESSAGE_MAX_AGE_MS = 2 * 60 * 1000;
+
+function isFreshTimestamp(value, now = Date.now()) {
+  if (value === undefined || value === null) return true;
+  // A timestamp without a zone (plain `timestamp` column) is stored in UTC; read it as UTC.
+  const hasZone = typeof value !== 'string' || /(Z|[+-]\d{2}(:?\d{2})?)$/i.test(value.trim());
+  const time = new Date(hasZone ? value : `${value.trim().replace(' ', 'T')}Z`).getTime();
+  // An unparseable timestamp fails closed.
+  if (!Number.isFinite(time)) return false;
+  return Math.abs(now - time) <= MESSAGE_MAX_AGE_MS;
 }
 
 // An auth error caused by the network or an Auth server fault is not the
@@ -98,11 +115,9 @@ export async function handleNotify({ method, headers, body }, { sendPush }) {
   const jwt = readBearerToken(headers);
   if (!jwt) return reply(401, { error: 'Unauthorized' });
 
-  const { match_id: matchId, text } = readBody(body);
-  if (!isValidMatchId(matchId)) return reply(400, { error: 'Missing match_id' });
-  if (typeof text !== 'string' || text.trim().length === 0) {
-    return reply(400, { error: 'Missing or invalid text' });
-  }
+  const { match_id: matchId, message_id: messageId } = readBody(body);
+  if (!isValidId(matchId)) return reply(400, { error: 'Missing match_id' });
+  if (!isValidId(messageId)) return reply(400, { error: 'Missing message_id' });
 
   try {
     const config = getSupabaseConfig();
@@ -142,6 +157,28 @@ export async function handleNotify({ method, headers, body }, { sendPush }) {
       return reply(403, { error: 'Forbidden' });
     }
     const receiverId = match.requester_id === callerId ? match.receiver_id : match.requester_id;
+
+    // The push must belong to a fresh message the caller wrote in this match.
+    const { data: message, error: messageError } = await callerClient
+      .from('messages')
+      .select('id, match_id, sender_id, text, created_at')
+      .eq('id', messageId)
+      .maybeSingle();
+    if (messageError) {
+      // 22P02: the id is not a valid value for the column type, i.e. no such message.
+      if (messageError.code === '22P02') return reply(403, { error: 'Forbidden' });
+      logError('message lookup failed', messageError);
+      return reply(500, { error: 'Internal error' });
+    }
+    if (
+      !message ||
+      String(message.sender_id) !== String(callerId) ||
+      String(message.match_id) !== String(match.id) ||
+      !isFreshTimestamp(message.created_at)
+    ) {
+      return reply(403, { error: 'Forbidden' });
+    }
+    const text = typeof message.text === 'string' ? message.text : '';
 
     // The receiver's device token: read with the service role when configured
     // (needed once profiles stop exposing device_token to other users),

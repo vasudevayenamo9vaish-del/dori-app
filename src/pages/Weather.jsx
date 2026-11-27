@@ -43,8 +43,12 @@ const Weather = () => {
   useEffect(() => {
     fetchCheckIns();
 
+    // Opt-in private channel (same switch as the chat channel); off by default.
+    const usePrivateChannel = import.meta.env.VITE_REALTIME_PRIVATE === 'true';
+    let cancelled = false;
+
     const channel = supabase
-      .channel('public:weather_check_ins')
+      .channel('public:weather_check_ins', usePrivateChannel ? { config: { private: true } } : undefined)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'weather_check_ins' }, (payload) => {
         setCheckIns(prev => {
           // Keep only the rendered fields; the poster's user_id never goes into state.
@@ -60,10 +64,21 @@ const Weather = () => {
           };
           return [newItem, ...prev];
         });
-      })
-      .subscribe();
+      });
+
+    if (usePrivateChannel) {
+      // Private channels need the user's JWT on the socket before joining.
+      supabase.realtime.setAuth()
+        .catch((err) => console.error('Realtime setAuth error:', err))
+        .finally(() => {
+          if (!cancelled) channel.subscribe();
+        });
+    } else {
+      channel.subscribe();
+    }
 
     return () => {
+      cancelled = true;
       supabase.removeChannel(channel);
     };
   }, []);

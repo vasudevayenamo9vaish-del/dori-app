@@ -48,6 +48,31 @@ const Chats = () => {
   useEffect(() => {
     videoCallStateRef.current = videoCallState;
   }, [videoCallState]);
+
+  // The current <VideoCall>'s signalling handler; the channel's webrtc_* listeners forward to it.
+  const signalHandlerRef = useRef(null);
+  const registerSignalHandler = (fn) => {
+    signalHandlerRef.current = fn;
+    return () => {
+      // Only clear our own registration: a remounted instance may have replaced it already.
+      if (signalHandlerRef.current === fn) signalHandlerRef.current = null;
+    };
+  };
+
+  // An unanswered outgoing call stops ringing after 45 seconds.
+  useEffect(() => {
+    if (videoCallState !== 'calling') return;
+    const timer = setTimeout(() => {
+      if (videoCallStateRef.current !== 'calling') return;
+      setCallState(null);
+      chatChannelRef.current?.send({
+        type: 'broadcast',
+        event: 'call_ended',
+        payload: { userId: user.id }
+      });
+    }, 45000);
+    return () => clearTimeout(timer);
+  }, [videoCallState, user.id]);
   const [isMuted, setIsMuted] = useState(false);
   const [showHug, setShowHug] = useState(false);
   const [showAcceptMascot, setShowAcceptMascot] = useState(false);
@@ -166,6 +191,13 @@ const Chats = () => {
             setTimeout(() => setShowHug(false), 4000);
           }
         });
+
+      // WebRTC signalling: registered once per channel and forwarded to the mounted <VideoCall>, if any.
+      ['webrtc_ready', 'webrtc_offer', 'webrtc_answer', 'webrtc_ice_candidate'].forEach((eventName) => {
+        channel.on('broadcast', { event: eventName }, (payload) => {
+          signalHandlerRef.current?.(eventName, payload);
+        });
+      });
 
       if (usePrivateChannel) {
         // Private channels need the user's JWT on the socket before joining.
@@ -392,25 +424,34 @@ const Chats = () => {
       return;
     }
 
-    setMessages(prev => {
-      // Prevent duplicate if Realtime event already added it
-      if (prev.find(m => m.id === data[0].id)) return prev;
-      return [...prev, data[0]];
-    });
-    
+    const inserted = data && data[0];
+    if (inserted) {
+      setMessages(prev => {
+        // Prevent duplicate if Realtime event already added it
+        if (prev.find(m => m.id === inserted.id)) return prev;
+        return [...prev, inserted];
+      });
+    }
+
     // Small delay to ensure DOM is updated before scrolling
     setTimeout(scrollToBottom, 100);
 
+    // The server only pushes for a fresh message we wrote, so it needs the stored row's id.
+    const messageId = inserted?.id;
+    if (messageId === undefined || messageId === null) return;
+
     // TRIGGER PUSH NOTIFICATION VIA LOCAL SERVER
     try {
-      // The server resolves the receiver and their device token from the match; it needs our access token.
+      // The server resolves the receiver, their device token and the text from the stored message; it needs our access token.
       const { data: { session } } = await supabase.auth.getSession();
       const accessToken = session?.access_token;
 
       if (accessToken) {
-        // Use Vercel API in production, local Node.js server in development
+        // Production: Vercel API. Native builds set VITE_API_BASE_URL, because a relative URL
+        // would resolve to the WebView's own origin. Development: local Node.js server.
+        const apiBase = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
         const apiUrl = import.meta.env.PROD
-          ? '/api/notify'
+          ? `${apiBase}/api/notify`
           : (Capacitor.isNativePlatform() ? 'http://10.0.2.2:3001/notify' : 'http://localhost:3001/notify');
 
         await fetch(apiUrl, {
@@ -421,7 +462,7 @@ const Chats = () => {
           },
           body: JSON.stringify({
             match_id: newMsg.match_id,
-            text: messageText
+            message_id: messageId
           })
         });
       }
@@ -697,6 +738,7 @@ const Chats = () => {
           channel={chatChannelRef.current}
           isInitiator={callRole === 'caller'}
           onEndCall={() => setCallState(null)}
+          registerSignalHandler={registerSignalHandler}
           remoteUser={activeChat}
           currentUser={user}
         />

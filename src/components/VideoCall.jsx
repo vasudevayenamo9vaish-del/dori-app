@@ -9,7 +9,7 @@ const configuration = {
   ]
 };
 
-export default function VideoCall({ channel, isInitiator, onEndCall, remoteUser, currentUser }) {
+export default function VideoCall({ channel, isInitiator, onEndCall, remoteUser, currentUser, registerSignalHandler }) {
   const localVideoRef = useRef(null);
   const remoteVideoRef = useRef(null);
   const peerConnectionRef = useRef(null);
@@ -21,6 +21,7 @@ export default function VideoCall({ channel, isInitiator, onEndCall, remoteUser,
 
   useEffect(() => {
     let isComponentMounted = true;
+    let unregisterSignalHandler = null;
 
     const initCall = async () => {
       try {
@@ -109,9 +110,7 @@ export default function VideoCall({ channel, isInitiator, onEndCall, remoteUser,
           });
         };
 
-        // 3. Signaling Listeners (handlers stay on the channel after unmount, so each checks isComponentMounted)
-        channel.on('broadcast', { event: 'webrtc_ready' }, (payload) => {
-          if (!isComponentMounted || payload.payload.userId === currentUser.id) return;
+        const onReady = (payload) => {
           const peerRole = payload.payload.role;
           if (isInitiator && peerRole === 'callee') {
             // The callee's listeners are attached, so the offer will not be lost.
@@ -121,10 +120,9 @@ export default function VideoCall({ channel, isInitiator, onEndCall, remoteUser,
             // The caller came up after our first ready; tell it again.
             sendReady();
           }
-        });
+        };
 
-        channel.on('broadcast', { event: 'webrtc_offer' }, async (payload) => {
-          if (!isComponentMounted || payload.payload.userId === currentUser.id) return;
+        const onOffer = async (payload) => {
           // Only the callee answers, and only the first offer of this call.
           if (isInitiator || offerAnswered) return;
           offerAnswered = true;
@@ -139,10 +137,9 @@ export default function VideoCall({ channel, isInitiator, onEndCall, remoteUser,
               payload: { answer, userId: currentUser.id }
             });
           } catch (e) { console.error("Error handling offer", e); }
-        });
+        };
 
-        channel.on('broadcast', { event: 'webrtc_answer' }, async (payload) => {
-          if (!isComponentMounted || payload.payload.userId === currentUser.id) return;
+        const onAnswer = async (payload) => {
           // Only the caller takes an answer, only after its own offer, and only once.
           if (!isInitiator || !offerSent || answerAccepted) return;
           answerAccepted = true;
@@ -150,10 +147,9 @@ export default function VideoCall({ channel, isInitiator, onEndCall, remoteUser,
             await pc.setRemoteDescription(new RTCSessionDescription(payload.payload.answer));
             await flushCandidates();
           } catch (e) { console.error("Error handling answer", e); }
-        });
+        };
 
-        channel.on('broadcast', { event: 'webrtc_ice_candidate' }, async (payload) => {
-          if (!isComponentMounted || payload.payload.userId === currentUser.id) return;
+        const onIceCandidate = async (payload) => {
           // Candidates that arrive before the remote description are queued.
           if (!pc.remoteDescription) {
             pendingCandidates.push(payload.payload.candidate);
@@ -162,14 +158,19 @@ export default function VideoCall({ channel, isInitiator, onEndCall, remoteUser,
           try {
             await pc.addIceCandidate(new RTCIceCandidate(payload.payload.candidate));
           } catch (e) { console.error("Error adding ice candidate", e); }
-        });
+        };
 
-        channel.on('broadcast', { event: 'call_ended' }, (payload) => {
-          if (!isComponentMounted) return;
-          if (payload.payload.userId !== currentUser.id) {
-            handleEndCall(false); // don't broadcast again
-          }
-        });
+        // 3. Signaling: Chats.jsx subscribes to the webrtc_* events a single time per chat and
+        // forwards them to the handler registered here. call_ended is handled in Chats.jsx
+        // (it unmounts this component).
+        const handleSignal = (event, payload) => {
+          if (!isComponentMounted || !payload?.payload || payload.payload.userId === currentUser.id) return;
+          if (event === 'webrtc_ready') onReady(payload);
+          else if (event === 'webrtc_offer') onOffer(payload);
+          else if (event === 'webrtc_answer') onAnswer(payload);
+          else if (event === 'webrtc_ice_candidate') onIceCandidate(payload);
+        };
+        unregisterSignalHandler = registerSignalHandler(handleSignal);
 
         // 4. Announce that our listeners are attached; the caller sends its offer once the callee is ready.
         sendReady();
@@ -188,6 +189,9 @@ export default function VideoCall({ channel, isInitiator, onEndCall, remoteUser,
 
     return () => {
       isComponentMounted = false;
+      // Clears the forwarded handler only if it is still ours (a remount may already have replaced it).
+      if (unregisterSignalHandler) unregisterSignalHandler();
+      // Stops tracks and closes the connection; no broadcast here.
       cleanup();
     };
   }, []); // Run once on mount

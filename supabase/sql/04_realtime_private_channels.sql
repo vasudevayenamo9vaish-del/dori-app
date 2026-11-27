@@ -103,12 +103,16 @@ create policy "dori_chat_guard_insert" on realtime.messages
 
 
 -- -----------------------------------------------------------------------------
--- OPTIONAL - only if you disable "Allow public access" AND the client then
--- joins 'matches_badge' / 'public:weather_check_ins' as PRIVATE channels.
+-- OPTIONAL - for 'matches_badge' / 'public:weather_check_ins'.
+-- The client joins these two as PRIVATE channels whenever it is built with
+-- VITE_REALTIME_PRIVATE=true (the same switch as chat_<id>), not only after
+-- "Allow public access" is disabled.
 -- Those channels carry only Postgres Changes (authorised by table RLS), but a
 -- private join may still be refused without a read policy on realtime.messages
--- (not confirmed from the docs - test it). This lets signed-in users join them;
--- nobody may send on them. Uncomment if needed:
+-- (UNVERIFIED - not confirmed from the docs, test it). If it is refused, the
+-- pending-request badge and the live weather feed stop updating. This lets
+-- signed-in users join them; nobody may send on them. Uncomment before turning
+-- the switch on, unless a test showed the join works without it:
 --
 -- drop policy if exists "dori_feed_topics_join" on realtime.messages;
 -- create policy "dori_feed_topics_join" on realtime.messages

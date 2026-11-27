@@ -128,7 +128,7 @@ Running in numeric order is fine as long as 05 waits for the client release.
 | Weather `insert({user_id: me, text, country})` | 05 INSERT: user_id = me. INSERT grants are unchanged. | Allowed |
 | Weather `select('id, text, country, created_at')` (new client) | 05 column grants. | Allowed. Old `select('*')` gets "permission denied". |
 | `rpc('discover_profiles')`, `rpc('delete_user')` | 03 / 08: executable by `authenticated`. 08 does not replace your `delete_user`. | Allowed |
-| Push endpoint (`api/_lib/notifyCore.js`, in progress): reads the match and the sender name with the caller's JWT, and the receiver's `device_token` with the service key if set, otherwise with the caller's JWT | 01 SELECT: party. Profiles are readable by signed-in users (block B only affects anon). | Works with or without `SUPABASE_SERVICE_ROLE_KEY` today. The key becomes required only with option B below. |
+| Push endpoint (`api/_lib/notifyCore.js`, body `{match_id, message_id}`): reads the match, the message (`id, match_id, sender_id, text, created_at`) and the sender name with the caller's JWT, and the receiver's `device_token` with the service key if set, otherwise with the caller's JWT | 01 SELECT: party. 02 SELECT: party (the caller reads its own message). Profiles are readable by signed-in users (block B only affects anon). | Works with or without `SUPABASE_SERVICE_ROLE_KEY` today. The key becomes required only with option B below. |
 
 Line numbers in this table refer to the `main` branch. The client is being
 changed in parallel, so they may have moved.
@@ -203,20 +203,28 @@ Rules:
 
 Order of switches:
 1. Apply 04.
-2. Build the client with `VITE_REALTIME_PRIVATE=true` (Chats.jsx then joins
-   `chat_<id>` with `config: { private: true }` and calls `realtime.setAuth()`).
+2. Build the client with `VITE_REALTIME_PRIVATE=true`. All three channels then
+   join with `config: { private: true }` after `realtime.setAuth()`:
+   `chat_<id>` (Chats.jsx), `matches_badge` (BottomNav.jsx) and
+   `public:weather_check_ins` (Weather.jsx). Without the switch all three stay
+   public, as before.
    **Do not turn this switch on before 04 is applied**, or chat broadcasts
    (typing, calls, hug) stop working. Until then the chat channel stays public:
    anyone with the anon key who knows a match id can listen to and send
    broadcasts on it. Chat messages themselves stay protected by 02.
-3. Only when every installed client uses private channels: in the dashboard,
-   Realtime > Settings, disable **"Allow public access"**. Until you do, public
-   channels still work for anyone. After you do, every non-private join is
-   rejected with `PrivateOnly`. **That includes `matches_badge` and
-   `public:weather_check_ins`**, which the client still joins as public
-   channels. Before you disable public access, those two channels must also
-   become private in the client. They may also need the optional read policy
-   commented out at the end of 04 (see open questions).
+   **`matches_badge` and `public:weather_check_ins` carry only Postgres
+   Changes.** It is **unverified** whether a private join of such a channel
+   needs a read policy on `realtime.messages`. If it does, the pending-request
+   badge and the live weather feed stop updating as soon as the switch is on.
+   So, at the same time as the switch: either enable the optional
+   `dori_feed_topics_join` policy commented out at the end of 04, or first test
+   on a staging project that both channels still receive events without it.
+3. Only when every installed client is built with the switch on: in the
+   dashboard, Realtime > Settings, disable **"Allow public access"**. Until you
+   do, public channels still work for anyone. After you do, every non-private
+   join is rejected with `PrivateOnly`, including `matches_badge` and
+   `public:weather_check_ins` from older clients that still join them as
+   public channels.
 
 Note from the Realtime docs: channel access is checked when a channel is
 joined and then cached for the connection. After an unmatch, the other party
@@ -473,7 +481,9 @@ docs, PostgreSQL docs, via Context7):
 Assumed (not verified):
 - Whether joining a *private* channel used only for Postgres Changes needs a
   read policy on `realtime.messages`. This is why the optional block is at the
-  end of 04.
+  end of 04. It matters as soon as the client is built with
+  `VITE_REALTIME_PRIVATE=true`, because `matches_badge` and
+  `public:weather_check_ins` then join as private (see "Realtime").
 - That `current_user` inside an invoker trigger is the API role (`anon` or
   `authenticated`, set by PostgREST/Storage/Realtime). Also that foreign-key
   cascades and SECURITY DEFINER functions run as the owner.

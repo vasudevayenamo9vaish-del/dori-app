@@ -5,7 +5,7 @@ import { CORS_HEADERS, handleNotify } from './_lib/notifyCore.js';
 
 // Chat push notifications (Vercel serverless function).
 // Requires `Authorization: Bearer <Supabase access token>` and a JSON body
-// { match_id, text }. All checks live in ./_lib/notifyCore.js.
+// { match_id, message_id }. All checks live in ./_lib/notifyCore.js.
 
 // Initialise Firebase Admin lazily, only once a request has passed every check.
 function getFirebaseMessaging() {
@@ -22,8 +22,9 @@ function getFirebaseMessaging() {
 }
 
 export default async function handler(req, res) {
-  // Wildcard origin is fine here: access is controlled by the bearer token, not cookies,
-  // and the Capacitor app calls from a different origin.
+  // Wildcard origin is fine here: access is controlled by the bearer token, not cookies.
+  // An installed Capacitor app runs on its own WebView origin (e.g. https://localhost or
+  // capacitor://localhost) and calls this endpoint cross-origin via VITE_API_BASE_URL.
   for (const [name, value] of Object.entries(CORS_HEADERS)) {
     res.setHeader(name, value);
   }

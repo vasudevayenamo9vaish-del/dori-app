@@ -28,20 +28,35 @@ const BottomNav = () => {
     
     fetchUnread();
     
+    // Opt-in private channel (same switch as the chat channel); off by default.
+    const usePrivateChannel = import.meta.env.VITE_REALTIME_PRIVATE === 'true';
+    let cancelled = false;
+
     // Listen for new matches
     const channel = supabase
-      .channel('matches_badge')
-      .on('postgres_changes', { 
-        event: '*', 
-        schema: 'public', 
+      .channel('matches_badge', usePrivateChannel ? { config: { private: true } } : undefined)
+      .on('postgres_changes', {
+        event: '*',
+        schema: 'public',
         table: 'matches',
         filter: `receiver_id=eq.${user.id}`
       }, () => {
         fetchUnread();
-      })
-      .subscribe();
-      
+      });
+
+    if (usePrivateChannel) {
+      // Private channels need the user's JWT on the socket before joining.
+      supabase.realtime.setAuth()
+        .catch((err) => console.error('Realtime setAuth error:', err))
+        .finally(() => {
+          if (!cancelled) channel.subscribe();
+        });
+    } else {
+      channel.subscribe();
+    }
+
     return () => {
+      cancelled = true;
       supabase.removeChannel(channel);
     }
   }, [user]);
