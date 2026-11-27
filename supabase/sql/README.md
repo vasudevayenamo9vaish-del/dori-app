@@ -10,7 +10,7 @@
 > - All files parse with the Postgres parser (libpg-query).
 > - Files 01 to 08 were executed twice against an in-process Postgres (PGlite)
 >   with hand-made stand-ins for Supabase's `auth`, `storage` and `realtime`
->   schemas. 62 behaviour checks passed with uuid ids, and again with text ids
+>   schemas. 71 behaviour checks passed with uuid ids, and again with text ids
 >   and text arrays.
 >
 > The stand-ins are not Supabase. The real PostgREST, Storage and Realtime
@@ -57,7 +57,7 @@ between one user and another user's data. These files tighten that boundary.
 |---|---|
 | `00_preflight.sql` | Read-only queries: columns and types, RLS on/off, live policies, grants, the upsert's unique index, triggers, foreign keys, `delete_user`, the realtime publication, the avatars bucket. |
 | `01_matches.sql` | Only the two parties can see or change a match. Requests must come from you, start as `pending`, and are refused if either side blocked the other. A trigger makes the ids immutable and allows only the status changes in the table below. |
-| `02_messages.sql` | Messages are readable only by the two parties. You can write only as yourself, and only into an `accepted` match. RLS enable is included but commented out. |
+| `02_messages.sql` | Messages are readable only by the two parties. You can write only as yourself, and only into an `accepted` match. The server sets `created_at` (`now()`). Messages cannot be edited by users: a restrictive policy blocks it, and a trigger that also works with RLS off. RLS enable is included but commented out. |
 | `03_discover_rpc.sql` | `discover_profiles()`: Discover cards with public columns only. Excludes you and blocks in both directions. |
 | `04_realtime_private_channels.sql` | Private Realtime channel `chat_<match id>`: only the parties of an accepted match may receive or send broadcasts. |
 | `05_weather_check_ins.sql` | The mood feed no longer exposes who posted (column privileges), and you can only post as yourself. |
@@ -119,7 +119,8 @@ Running in numeric order is fine as long as 05 waits for the client release.
 | Chats.jsx:259 unmatch, :290 block + unmatch | Trigger: accepted to declined by either party. | Allowed |
 | Chats.jsx:286 / Profile.jsx:116 `profiles.update({blocked_users})` on own row | 07 UPDATE restrictive: id = me. | Allowed |
 | Chats.jsx:293 `reports.insert({reporter_id: me, ...})` with no `.select()` | 08 INSERT: reporter = me. No read-back is needed. | Allowed |
-| Chats.jsx:330 `messages.insert({match_id, sender_id: me, text}).select()` | 02 INSERT: sender = me, party, match accepted. The `.select()` passes the party read rule. | Allowed. Refused for a match that is not accepted. |
+| Chats.jsx:330 `messages.insert({match_id, sender_id: me, text}).select()` | 02 INSERT: sender = me, party, match accepted. The trigger sets `created_at = now()`; the client never sends it. The `.select()` passes the party read rule. | Allowed. Refused for a match that is not accepted. |
+| Any `messages.update(...)` by a user (the app has none) | 02: the restrictive UPDATE policy matches no rows. With RLS off, the trigger refuses (42501). | Refused. The service role and owner are not affected. |
 | Chats.jsx:245 fetch messages; Realtime INSERT feed on `messages` | 02 SELECT: party. | Allowed for both parties |
 | Chats fetchMatches (with embedded requester/receiver profiles), BottomNav badge and its `matches` feed | 01 SELECT: party. Profiles remain readable when signed in. | Allowed |
 | Onboarding / AuthContext `profiles.insert({id: me, ...})`, including the auto-profile (`age 25, dob 2000-01-01`) | 07 INSERT: id = me. The trigger recomputes age. | Allowed. The auto-profile's age is stored as **26** (as of Nov 2026), not 25. |
@@ -128,7 +129,7 @@ Running in numeric order is fine as long as 05 waits for the client release.
 | Weather `insert({user_id: me, text, country})` | 05 INSERT: user_id = me. INSERT grants are unchanged. | Allowed |
 | Weather `select('id, text, country, created_at')` (new client) | 05 column grants. | Allowed. Old `select('*')` gets "permission denied". |
 | `rpc('discover_profiles')`, `rpc('delete_user')` | 03 / 08: executable by `authenticated`. 08 does not replace your `delete_user`. | Allowed |
-| Push endpoint (`api/_lib/notifyCore.js`, body `{match_id, message_id}`): reads the match, the message (`id, match_id, sender_id, text, created_at`) and the sender name with the caller's JWT, and the receiver's `device_token` with the service key if set, otherwise with the caller's JWT | 01 SELECT: party. 02 SELECT: party (the caller reads its own message). Profiles are readable by signed-in users (block B only affects anon). | Works with or without `SUPABASE_SERVICE_ROLE_KEY` today. The key becomes required only with option B below. |
+| Push endpoint (`api/_lib/notifyCore.js`, body `{match_id, message_id}`): reads the match, the message (`id, match_id, sender_id, text, created_at`) and the sender name with the caller's JWT, and the receiver's `device_token` with the service key if set, otherwise with the caller's JWT | 01 SELECT: party. 02 SELECT: party (the caller reads its own message). Profiles are readable by signed-in users (block B only affects anon). | Works with or without `SUPABASE_SERVICE_ROLE_KEY` today. The key becomes required only with option B below. The 2-minute freshness check on `created_at` holds only once 02 is applied (server-set `created_at`, no edits); before that, a user can forge or rewrite `created_at`. |
 
 Line numbers in this table refer to the `main` branch. The client is being
 changed in parallel, so they may have moved.
@@ -267,9 +268,16 @@ what each file created:
   drop function if exists public.dori_matches_guard();
   drop function if exists public.dori_is_blocked_with(text);
   ```
-- **02**: Messages into non-accepted matches are refused. If you enabled RLS
-  and something else reads `messages` with a user key, it is now limited.
+- **02**: Messages into non-accepted matches are refused. A client-sent
+  `created_at` is replaced by the server time. Users can no longer edit
+  messages. If you enabled RLS and something else reads `messages` with a user
+  key, it is now limited.
   ```sql
+  drop trigger if exists dori_messages_set_created_at on public.messages;
+  drop trigger if exists dori_messages_no_update on public.messages;
+  drop function if exists public.dori_messages_set_created_at();
+  drop function if exists public.dori_messages_no_update();
+  drop policy if exists "dori_messages_update_restrict" on public.messages;
   drop policy if exists "dori_messages_select_restrict" on public.messages;
   drop policy if exists "dori_messages_insert_restrict" on public.messages;
   drop policy if exists "dori_messages_select" on public.messages;
@@ -385,12 +393,24 @@ with the same headers.
   - The push endpoint can read the receiver's token server-side with
     `SUPABASE_SERVICE_ROLE_KEY` (api/_lib/notifyCore.js reads it), which still
     works once users can no longer read each other's tokens.
-- **C. Lock down UPDATE/DELETE on `messages`, `weather_check_ins` and
-  `reports`** with `using (false)` restrictive policies, and limit `profiles`
-  DELETE to the own row. The app never does these. Not added, because they
-  were outside the agreed scope. Check Q3 for permissive policies that allow
-  them. Example:
-  `create policy "dori_messages_update_deny" on public.messages as restrictive for update to anon, authenticated using (false);`
+- **C. Lock down DELETE on `messages`, and UPDATE/DELETE on
+  `weather_check_ins` and `reports`,** with `using (false)` restrictive
+  policies, and limit `profiles` DELETE to the own row. The app never does
+  these. Not added, because they were outside the agreed scope. (UPDATE on
+  `messages` is already locked by 02.) Check Q3 for permissive policies that
+  allow them. Example:
+  `create policy "dori_messages_delete_deny" on public.messages as restrictive for delete to anon, authenticated using (false);`
+- **D. One push per message.** The push endpoint only accepts a message from
+  the last 2 minutes, but inside that window the same `message_id` can be
+  pushed again and again. To prevent that, the server records each push with
+  the service role. Either add a `notified_at` column to `messages`, or create
+  a small table keyed by message id (e.g. `message_pushes(message_id primary
+  key, pushed_at)`) that only the service role can write. The endpoint then
+  sends only if it can claim the message first, e.g.
+  `update ... set notified_at = now() where id = $1 and notified_at is null
+  returning id`, or an insert that fails on the duplicate key. This needs a
+  small change in `api/_lib/notifyCore.js` and `SUPABASE_SERVICE_ROLE_KEY` on
+  the server. Users must not be able to write the marker.
 
 ## The old root files
 

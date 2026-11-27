@@ -81,7 +81,8 @@ function isValidId(id) {
 const MESSAGE_MAX_AGE_MS = 2 * 60 * 1000;
 
 function isFreshTimestamp(value, now = Date.now()) {
-  if (value === undefined || value === null) return true;
+  // A message without a timestamp cannot be shown to be fresh: fail closed.
+  if (value === undefined || value === null) return false;
   // A timestamp without a zone (plain `timestamp` column) is stored in UTC; read it as UTC.
   const hasZone = typeof value !== 'string' || /(Z|[+-]\d{2}(:?\d{2})?)$/i.test(value.trim());
   const time = new Date(hasZone ? value : `${value.trim().replace(' ', 'T')}Z`).getTime();
@@ -179,6 +180,8 @@ export async function handleNotify({ method, headers, body }, { sendPush }) {
       return reply(403, { error: 'Forbidden' });
     }
     const text = typeof message.text === 'string' ? message.text : '';
+    // Nothing to show: no push for an empty message.
+    if (text.trim().length === 0) return reply(200, { success: true });
 
     // The receiver's device token: read with the service role when configured
     // (needed once profiles stop exposing device_token to other users),

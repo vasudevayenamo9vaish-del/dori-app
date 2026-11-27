@@ -8,8 +8,14 @@
 --     a match you are a party of, and only while that match is 'accepted'.
 --     (The client only opens a chat for accepted matches, Chats.jsx:193/442;
 --     no message is sent with a pending request.)
---   * Edits / deletes are NOT restricted here (the app never does either; see
---     README option C).
+--   * created_at is set by the server (now()) on insert; a client-sent value
+--     is ignored. The push endpoint's 2-minute freshness check relies on it.
+--   * Messages are immutable: end users cannot UPDATE them (restrictive
+--     policy, plus a trigger that also holds when RLS is off).
+--   * Deletes are NOT restricted here (the app never deletes; see README
+--     option C).
+--   The client inserts only {match_id, sender_id, text} and never updates
+--   messages (Chats.jsx), so nothing changes for the app.
 --
 -- Restrictive policies only take effect when RLS is enabled on the table.
 -- RLS is NOT enabled here automatically: see the commented block at the end
@@ -62,6 +68,75 @@ create policy "dori_messages_insert_restrict" on public.messages
         and (select auth.uid())::text in (m.requester_id::text, m.receiver_id::text)
     )
   );
+
+-- No edits by end users.
+drop policy if exists "dori_messages_update_restrict" on public.messages;
+create policy "dori_messages_update_restrict" on public.messages
+  as restrictive for update to anon, authenticated
+  using (false);
+
+
+-- -----------------------------------------------------------------------------
+-- Triggers. Same end-user gate as 01_matches.sql: only statements running as
+-- anon / authenticated (current_user; the functions are SECURITY INVOKER) are
+-- affected. The service role, the SQL editor (postgres), foreign-key cascades
+-- and SECURITY DEFINER functions run as other roles and are not changed.
+-- -----------------------------------------------------------------------------
+
+-- Server-side timestamp on insert.
+create or replace function public.dori_messages_set_created_at()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if current_user in ('anon', 'authenticated') then
+    new.created_at := now();
+  end if;
+  return new;
+end;
+$$;
+
+revoke execute on function public.dori_messages_set_created_at() from public, anon, authenticated;
+
+-- Created only if messages.created_at exists (otherwise the trigger would fail
+-- on every insert).
+do $$
+begin
+  drop trigger if exists dori_messages_set_created_at on public.messages;
+  if exists (select 1 from information_schema.columns
+             where table_schema = 'public' and table_name = 'messages'
+               and column_name = 'created_at') then
+    create trigger dori_messages_set_created_at
+      before insert on public.messages
+      for each row execute function public.dori_messages_set_created_at();
+  else
+    raise notice 'dori 02: public.messages has no created_at column - trigger dori_messages_set_created_at not created.';
+  end if;
+end
+$$;
+
+-- Messages are immutable for end users, also when RLS is off.
+create or replace function public.dori_messages_no_update()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if current_user in ('anon', 'authenticated') then
+    raise exception 'Messages cannot be edited' using errcode = '42501';
+  end if;
+  return new;
+end;
+$$;
+
+revoke execute on function public.dori_messages_no_update() from public, anon, authenticated;
+
+drop trigger if exists dori_messages_no_update on public.messages;
+create trigger dori_messages_no_update
+  before update on public.messages
+  for each row execute function public.dori_messages_no_update();
+
 
 -- Permissive companions with the same conditions as the restrictive ones.
 -- They widen nothing, but they mean that enabling RLS (below) does not lock

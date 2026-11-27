@@ -450,6 +450,9 @@ const Chats = () => {
         // Production: Vercel API. Native builds set VITE_API_BASE_URL, because a relative URL
         // would resolve to the WebView's own origin. Development: local Node.js server.
         const apiBase = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+        if (import.meta.env.PROD && !apiBase && Capacitor.isNativePlatform()) {
+          console.warn('VITE_API_BASE_URL is not set: push notifications cannot reach the server from a native build.');
+        }
         const apiUrl = import.meta.env.PROD
           ? `${apiBase}/api/notify`
           : (Capacitor.isNativePlatform() ? 'http://10.0.2.2:3001/notify' : 'http://localhost:3001/notify');
