@@ -2,8 +2,8 @@ name: Supabase Keep-Alive
 
 on:
   schedule:
-    - cron: "0 0 */3 * *" # Runs every 3 days at midnight
-  workflow_dispatch: # Allows manual trigger
+    - cron: "0 0 */2 * *" # Runs every 2 days at midnight to keep database active
+  workflow_dispatch: # Allows manual trigger anytime
 
 jobs:
   ping-supabase:
