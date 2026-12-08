@@ -64,42 +64,50 @@ select 'public.reports' as table_name, relrowsecurity as rls_enabled
 from pg_class where oid = 'public.reports'::regclass;
 
 
--- ===================== PART 2: delete_user() (REFERENCE) =====================
--- COMPARE WITH YOUR EXISTING FUNCTION FROM 00_preflight Q10 BEFORE REPLACING.
--- The replacement below is COMMENTED OUT on purpose: running this file must
--- not overwrite a function nobody here has seen. If your current function
--- does more (e.g. deletes storage files, or rows that are not removed by
--- ON DELETE CASCADE - see Q9), keep that logic. If Q10 shows a different
--- return type, "create or replace" fails; then drop the old function first
--- (drop function public.delete_user();) on purpose.
---
--- What the reference does: deletes the CALLER's own auth user and nothing
--- else. Rows in public tables go only through their foreign keys' ON DELETE
--- rules (Q9). Must be created by a role that can delete from auth.users (the
--- SQL editor's postgres role can). To use it, uncomment:
---
--- create or replace function public.delete_user()
--- returns void
--- language sql
--- volatile
--- security definer
--- set search_path = ''
--- as $$
---   delete from auth.users where id = auth.uid();
--- $$;
-
--- Always safe: whatever delete_user() exists, only signed-in users may call it.
+-- ===================== PART 2: delete_user() =====================
+-- Deletes all rows belonging to the caller in foreign-key dependency order
+-- (because live FKs are NO ACTION) and then deletes the auth.users row.
 begin;
 
-do $$
+create or replace function public.delete_user()
+returns void
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+declare
+  uid uuid := auth.uid();
 begin
-  if to_regprocedure('public.delete_user()') is null then
-    raise warning 'dori 08: public.delete_user() does not exist - account deletion in the app fails until it is created (see PART 2).';
-  else
-    revoke execute on function public.delete_user() from public, anon;
-    grant execute on function public.delete_user() to authenticated;
+  if uid is null then
+    raise exception 'Not signed in' using errcode = '42501';
   end if;
-end
+
+  delete from public.messages
+  where sender_id = uid
+     or match_id in (
+       select id from public.matches
+       where requester_id = uid or receiver_id = uid
+     );
+
+  delete from public.matches
+  where requester_id = uid or receiver_id = uid;
+
+  delete from public.reports
+  where reporter_id = uid or reported_id = uid;
+
+  delete from public.weather_check_ins
+  where user_id = uid;
+
+  delete from public.profiles
+  where id = uid;
+
+  delete from auth.users
+  where id = uid;
+end;
 $$;
+
+revoke execute on function public.delete_user() from public, anon;
+grant execute on function public.delete_user() to authenticated;
 
 commit;

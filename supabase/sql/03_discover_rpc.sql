@@ -71,11 +71,16 @@ begin
     set search_path = ''
     as $body$
       with me as (
-        -- ids the caller has blocked, as text (works for uuid[] and text[])
+        -- ids the caller has blocked, as text (from jsonb array)
         select coalesce(array(
-                 select b.v::text
+                 select b.v
                  from public.profiles x
-                 cross join lateral unnest(x.blocked_users) as b(v)
+                 cross join lateral pg_catalog.jsonb_array_elements_text(
+                   case
+                     when pg_catalog.jsonb_typeof(x.blocked_users) = 'array' then x.blocked_users
+                     else '[]'::jsonb
+                   end
+                 ) as b(v)
                  where x.id::text = auth.uid()::text
                ), '{}'::text[]) as blocked
       )
@@ -87,8 +92,13 @@ begin
         and not (p.id::text = any (me.blocked))
         and not exists (
           select 1
-          from unnest(p.blocked_users) as pb(v)
-          where pb.v::text = auth.uid()::text
+          from pg_catalog.jsonb_array_elements_text(
+            case
+              when pg_catalog.jsonb_typeof(p.blocked_users) = 'array' then p.blocked_users
+              else '[]'::jsonb
+            end
+          ) as pb(v)
+          where pb.v = auth.uid()::text
         )
     $body$
   $fn$, ret_list, sel_list);

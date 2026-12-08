@@ -20,8 +20,8 @@
 --       declined -> accepted   refused (a declined request must be re-sent)
 --
 -- Type notes: ids may be uuid or text, status may be text or an enum, and
--- blocked_users may be uuid[] or text[]. Comparisons against auth.uid() and
--- against string literals therefore go through ::text.
+-- blocked_users is jsonb (JSON array of user ids). Comparisons against auth.uid()
+-- and against string literals therefore go through ::text.
 -- =============================================================================
 
 begin;
@@ -54,7 +54,7 @@ $$;
 -- Answers only about the calling user (auth.uid()), so it cannot be used to
 -- look up block lists of other pairs. SECURITY DEFINER so it works even if the
 -- caller can no longer read other users' blocked_users (README option B).
--- unnest(...)::text works for both uuid[] and text[].
+-- Reads jsonb arrays safely via jsonb_array_elements_text.
 -- (03_discover_rpc.sql uses the same rule inline, for all rows at once.)
 -- -----------------------------------------------------------------------------
 create or replace function public.dori_is_blocked_with(other_id text)
@@ -67,9 +67,14 @@ as $$
   select exists (
     select 1
     from public.profiles p
-    cross join lateral unnest(p.blocked_users) as b(blocked_id)
-    where (p.id::text = auth.uid()::text and b.blocked_id::text = other_id)
-       or (p.id::text = other_id and b.blocked_id::text = auth.uid()::text)
+    cross join lateral pg_catalog.jsonb_array_elements_text(
+      case
+        when pg_catalog.jsonb_typeof(p.blocked_users) = 'array' then p.blocked_users
+        else '[]'::jsonb
+      end
+    ) as b(blocked_id)
+    where (p.id::text = auth.uid()::text and b.blocked_id = other_id)
+       or (p.id::text = other_id and b.blocked_id = auth.uid()::text)
   );
 $$;
 
