@@ -367,12 +367,18 @@ const Chats = () => {
     const blockedUserId = activeChat.id;
     if (window.confirm("Are you sure you want to block this user? You will not see their messages or profile anymore.")) {
       try {
-        const { data: profileData } = await supabase.from('profiles').select('blocked_users').eq('id', user.id).single();
-        const currentBlocks = profileData?.blocked_users || [];
+        const { data: profileData } = await supabase
+          .from('profiles_private')
+          .select('blocked_users')
+          .eq('id', user.id)
+          .maybeSingle();
+        const currentBlocks = Array.isArray(profileData?.blocked_users) ? profileData.blocked_users : [];
         
         if (!currentBlocks.includes(blockedUserId)) {
           const newBlocks = [...currentBlocks, blockedUserId];
-          await supabase.from('profiles').update({ blocked_users: newBlocks }).eq('id', user.id);
+          await supabase
+            .from('profiles_private')
+            .upsert({ id: user.id, blocked_users: newBlocks }, { onConflict: 'id' });
         }
         
         // Unmatch them to remove from chat list
@@ -447,9 +453,10 @@ const Chats = () => {
       const accessToken = session?.access_token;
 
       if (accessToken) {
-        // Production: Vercel API. Native builds set VITE_API_BASE_URL, because a relative URL
-        // would resolve to the WebView's own origin. Development: local Node.js server.
-        const apiBase = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+        // Production web uses relative /api/notify; native Capacitor builds use VITE_API_BASE_URL.
+        const apiBase = Capacitor.isNativePlatform()
+          ? (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
+          : '';
         if (import.meta.env.PROD && !apiBase && Capacitor.isNativePlatform()) {
           console.warn('VITE_API_BASE_URL is not set: push notifications cannot reach the server from a native build.');
         }

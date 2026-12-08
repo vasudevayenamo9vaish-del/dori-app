@@ -113,12 +113,19 @@ const Profile = () => {
     if (!profile?.blocked_users) return;
     const newBlocks = profile.blocked_users.filter(id => id !== blockedId);
     
-    await supabase.from('profiles').update({ blocked_users: newBlocks }).eq('id', user.id);
+    const { error } = await supabase
+      .from('profiles_private')
+      .upsert({ id: user.id, blocked_users: newBlocks }, { onConflict: 'id' });
+
+    if (error) {
+      console.error('Error unblocking user:', error);
+      return;
+    }
     
     // Update local state so it disappears instantly
     setBlockedUsers(prev => prev.filter(u => u.id !== blockedId));
     // Fetch profile globally so the context knows about the update
-    fetchProfile();
+    fetchProfile(user.id);
   };
   
   const handleImageUpload = async (e) => {
@@ -212,7 +219,6 @@ const Profile = () => {
         .from('profiles')
         .update({
           first_name: firstName,
-          dob: dob,
           age: age,
           country: country,
           gender: gender,
@@ -222,6 +228,12 @@ const Profile = () => {
         .eq('id', user.id);
 
       if (error) throw error;
+
+      const { error: privError } = await supabase
+        .from('profiles_private')
+        .upsert({ id: user.id, dob: dob || null }, { onConflict: 'id' });
+
+      if (privError) throw privError;
       
       await fetchProfile(user.id);
       setMessage('Profile updated successfully!');

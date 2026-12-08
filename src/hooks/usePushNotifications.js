@@ -36,9 +36,8 @@ export const usePushNotifications = (user, navigate) => {
         
         if (currentUser) {
           const { error } = await supabase
-            .from('profiles')
-            .update({ device_token: token.value })
-            .eq('id', currentUser.id);
+            .from('profiles_private')
+            .upsert({ id: currentUser.id, device_token: token.value }, { onConflict: 'id' });
 
           if (error) {
             console.error('Supabase token update error:', error);

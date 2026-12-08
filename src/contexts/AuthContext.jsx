@@ -4,8 +4,8 @@ import { getDefaultAvatar } from '../utils/avatarCatalog';
 
 const AuthContext = createContext();
 
-// Own-row columns the app reads from `profile`; the client does not read the push token.
-const PROFILE_COLUMNS = 'id, first_name, dob, age, country, gender, bio, avatar_url, current_mood, looking_for, blocked_users';
+// Public profile columns only; sensitive fields (dob, device_token, blocked_users) live in `profiles_private`.
+const PROFILE_COLUMNS = 'id, first_name, age, country, gender, bio, avatar_url, current_mood, looking_for';
 
 export const AuthProvider = ({ children }) => {
   const [session, setSession] = useState(null);
@@ -77,8 +77,7 @@ export const AuthProvider = ({ children }) => {
             {
               id: userId,
               first_name: initialName,
-              age: 25,
-              dob: '2000-01-01',
+              age: 26,
               country: 'Worldwide',
               gender: 'Prefer not to say',
               avatar_url: initialAvatar
@@ -88,12 +87,35 @@ export const AuthProvider = ({ children }) => {
           .single();
           
         if (!insertError && newProfile) {
-          setProfile(newProfile);
+          const { error: privError } = await supabase
+            .from('profiles_private')
+            .upsert({ id: userId, dob: '2000-01-01', blocked_users: [] }, { onConflict: 'id' });
+          if (privError) console.error('Error creating private profile:', privError);
+
+          setProfile({
+            ...newProfile,
+            dob: '2000-01-01',
+            blocked_users: [],
+          });
         } else {
           setProfile(null);
         }
       } else {
-        setProfile(data);
+        const { data: privateData, error: privError } = await supabase
+          .from('profiles_private')
+          .select('dob, blocked_users')
+          .eq('id', userId)
+          .maybeSingle();
+
+        if (privError) {
+          console.error('Error fetching private profile:', privError);
+        }
+
+        setProfile({
+          ...data,
+          dob: privateData?.dob || null,
+          blocked_users: Array.isArray(privateData?.blocked_users) ? privateData.blocked_users : [],
+        });
       }
     } catch (err) {
       console.error(err);

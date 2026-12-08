@@ -68,9 +68,9 @@ const Discover = () => {
       const matchedIds = activeMatches.flatMap(m => [m.receiver_id, m.requester_id]);
       
       const { data: currentUserProfile } = await supabase
-        .from('profiles').select('blocked_users').eq('id', user.id).single();
+        .from('profiles_private').select('blocked_users').eq('id', user.id).maybeSingle();
         
-      const blockedUsers = currentUserProfile?.blocked_users || [];
+      const blockedUsers = Array.isArray(currentUserProfile?.blocked_users) ? currentUserProfile.blocked_users : [];
       
       let availableProfiles = data.filter(p => !blockedUsers.includes(p.id));
       

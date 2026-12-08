@@ -183,16 +183,15 @@ export async function handleNotify({ method, headers, body }, { sendPush }) {
     // Nothing to show: no push for an empty message.
     if (text.trim().length === 0) return reply(200, { success: true });
 
-    // The receiver's device token: read with the service role when configured
-    // (needed once profiles stop exposing device_token to other users),
-    // otherwise with the caller's own permissions.
+    // The receiver's device token lives in owner-only `profiles_private` and is read with
+    // SUPABASE_SERVICE_ROLE_KEY on the server.
     const tokenClient = config.serviceRoleKey
       ? createClient(config.url, config.serviceRoleKey, { auth: SERVER_AUTH_OPTIONS })
       : callerClient;
 
     const [senderResult, receiverResult] = await Promise.all([
       callerClient.from('profiles').select('first_name').eq('id', callerId).maybeSingle(),
-      tokenClient.from('profiles').select('device_token').eq('id', receiverId).maybeSingle(),
+      tokenClient.from('profiles_private').select('device_token').eq('id', receiverId).maybeSingle(),
     ]);
 
     if (receiverResult.error) {

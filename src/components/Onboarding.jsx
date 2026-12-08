@@ -82,7 +82,6 @@ const Onboarding = () => {
           id: user.id,
           first_name: firstName,
           age: age,
-          dob: dob,
           country: country,
           gender: gender,
           bio: bio,
@@ -91,6 +90,12 @@ const Onboarding = () => {
       ]);
 
       if (insertError) throw insertError;
+
+      const { error: privError } = await supabase
+        .from('profiles_private')
+        .upsert({ id: user.id, dob: dob }, { onConflict: 'id' });
+
+      if (privError) throw privError;
       
       // Update global context
       await fetchProfile(user.id);
